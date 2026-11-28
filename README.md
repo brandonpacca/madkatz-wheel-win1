@@ -165,6 +165,22 @@ programma o da `C:\Program Files\vJoy\x64\`.
 | Il volante tira dal lato sbagliato | `[ffb] invert = 1` |
 | FFB debole / il volante non si muove con forze piccole | aumenta `min_force` (10-25) e/o `gain` |
 | Volante solo vibrante | `[ffb] mode = rumble` |
+| Sterzo sempre duro | vedi [Sterzo sempre duro](#sterzo-sempre-duro) |
 | Il centro non è a zero | `[steering] center_offset` |
 | `pkt 0` nello stato durante il gioco | il gioco non sta inviando FFB a vJoy: abilita il force feedback nelle opzioni del gioco |
 | Windows SmartScreen blocca l'exe | *Ulteriori informazioni* → *Esegui comunque* (l'eseguibile non è firmato) |
+
+### Sterzo sempre duro
+
+1. **Chiudi il programma e il gioco** e gira il volante (oppure guarda il passo 0 di `--ffb-test`).
+   Se è duro anche così, la rigidità viene dalla **molla di centraggio interna** del volante,
+   gestita dal suo firmware: nessun programma su PC può disattivarla, perché il driver
+   Microsoft non espone alcun comando per farlo.
+2. Se è morbido a programma chiuso ma duro in gioco, guarda la riga di stato mentre giri:
+   - `FFB` vicino a 0% → la rigidità non arriva dal programma.
+   - `Effetti` mostra cosa sta inviando il gioco: **S** = spring (molla), **D** = damper,
+     **F** = friction. Abbassa il relativo `*_gain` in `[ffb]`, ad esempio `spring_gain = 30`.
+   - Puoi anche ridurre `gain` o spegnere il force feedback del gioco dalle sue opzioni.
+3. Prova a disattivare del tutto il FFB con `[ffb] enabled = 0`: se diventa morbido, il
+   problema è negli effetti inviati dal gioco e si regola con i parametri qui sopra.
+

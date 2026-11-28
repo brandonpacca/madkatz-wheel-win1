@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include "vjoy_api.h"
@@ -111,7 +112,10 @@ struct Config {
     bool   ffb = true;
     int    ffbMode = 0;       // 0 = directional, 1 = rumble, 2 = left, 3 = right
     bool   ffbInvert = false;
-    double ffbGain = 1.0, ffbMinForce = 0.0, ffbDamperScale = 0.25, ffbInertiaScale = 0.02;
+    double ffbGain = 1.0, ffbMinForce = 0.0, ffbDeadzone = 0.03, ffbDamperScale = 0.1, ffbInertiaScale = 0.005;
+    // guadagno per tipo di effetto (0..3)
+    double gConst = 1.0, gRamp = 1.0, gPeriodic = 1.0, gSpring = 1.0, gDamper = 0.0, gFriction = 0.0, gInertia = 0.0;
+    bool   ffbDebug = false;
     int    ffbRateMs = 8;
 } g_cfg;
 
@@ -196,8 +200,17 @@ static void loadConfig() {
     c.ffbInvert       = iniBool(L"ffb", L"invert", false);
     c.ffbGain         = clampd(iniDbl(L"ffb", L"gain", 100.0) / 100.0, 0.0, 3.0);
     c.ffbMinForce     = clampd(iniDbl(L"ffb", L"min_force", 0.0) / 100.0, 0.0, 0.9);
-    c.ffbDamperScale  = clampd(iniDbl(L"ffb", L"damper_scale", 0.25), 0.0, 10.0);
-    c.ffbInertiaScale = clampd(iniDbl(L"ffb", L"inertia_scale", 0.02), 0.0, 10.0);
+    c.ffbDeadzone     = clampd(iniDbl(L"ffb", L"deadzone", 3.0) / 100.0, 0.0, 0.5);
+    c.ffbDamperScale  = clampd(iniDbl(L"ffb", L"damper_scale", 0.1), 0.0, 10.0);
+    c.ffbInertiaScale = clampd(iniDbl(L"ffb", L"inertia_scale", 0.005), 0.0, 10.0);
+    c.gConst    = clampd(iniDbl(L"ffb", L"constant_gain", 100.0) / 100.0, 0.0, 3.0);
+    c.gRamp     = clampd(iniDbl(L"ffb", L"ramp_gain", 100.0) / 100.0, 0.0, 3.0);
+    c.gPeriodic = clampd(iniDbl(L"ffb", L"periodic_gain", 100.0) / 100.0, 0.0, 3.0);
+    c.gSpring   = clampd(iniDbl(L"ffb", L"spring_gain", 100.0) / 100.0, 0.0, 3.0);
+    c.gDamper   = clampd(iniDbl(L"ffb", L"damper_gain", 0.0) / 100.0, 0.0, 3.0);
+    c.gFriction = clampd(iniDbl(L"ffb", L"friction_gain", 0.0) / 100.0, 0.0, 3.0);
+    c.gInertia  = clampd(iniDbl(L"ffb", L"inertia_gain", 0.0) / 100.0, 0.0, 3.0);
+    c.ffbDebug  = iniBool(L"ffb", L"show_effects", true);
     c.ffbRateMs       = (int)clampd(iniInt(L"ffb", L"update_ms", 8), 2, 100);
 }
 
@@ -343,9 +356,12 @@ static double conditionForce(const vj::FFB_EFF_COND& c, double metric) {
 
 // pos: posizione volante -1..1 (positivo = destra), vel: unita'/s, acc: unita'/s^2
 // ritorna forza -1..1 (positivo = spinge a destra)
+static unsigned g_activeMask = 0;   // bit = tipo di effetto in esecuzione (per la riga di stato)
+
 static double computeForce(double pos, double vel, double acc, DWORD now) {
     EnterCriticalSection(&g_ffbLock);
     double total = 0.0;
+    unsigned mask = 0;
     if (g_actuators && !g_paused) {
         for (int i = 1; i < kMaxEffects; ++i) {
             Effect& e = g_eff[i];
@@ -356,12 +372,14 @@ static double computeForce(double pos, double vel, double acc, DWORD now) {
                 if (e.loopsLeft != 0) { if (e.loopsLeft > 0) --e.loopsLeft; e.startTick = now; elapsed = 0; }
                 else { e.playing = false; continue; }
             }
-            double f = 0.0;
+            double f = 0.0, tg = 1.0;
+            mask |= 1u << e.type;
             switch (e.type) {
-            case vj::ET_CONST: f = e.constMag / 10000.0 * e.dir; break;
+            case vj::ET_CONST: f = e.constMag / 10000.0 * e.dir; tg = g_cfg.gConst; break;
             case vj::ET_RAMP: {
                 double t = finite ? clampd((double)elapsed / e.duration, 0.0, 1.0) : 0.0;
                 f = (e.rampStart + (e.rampEnd - e.rampStart) * t) / 10000.0 * e.dir;
+                tg = g_cfg.gRamp;
                 break;
             }
             case vj::ET_SQR: case vj::ET_SINE: case vj::ET_TRNGL: case vj::ET_STUP: case vj::ET_STDN: {
@@ -375,22 +393,25 @@ static double computeForce(double pos, double vel, double acc, DWORD now) {
                 default:           w = 1.0 - 2.0 * x; break;
                 }
                 f = (e.perOff + (double)e.perMag * w) / 10000.0 * e.dir;
+                tg = g_cfg.gPeriodic;
                 break;
             }
-            case vj::ET_SPRNG: if (e.hasCond) f = conditionForce(e.cond, pos); break;
-            case vj::ET_DMPR:  if (e.hasCond) f = conditionForce(e.cond, vel * g_cfg.ffbDamperScale); break;
-            case vj::ET_INRT:  if (e.hasCond) f = conditionForce(e.cond, acc * g_cfg.ffbInertiaScale); break;
+            case vj::ET_SPRNG: if (e.hasCond) f = conditionForce(e.cond, pos); tg = g_cfg.gSpring; break;
+            case vj::ET_DMPR:  if (e.hasCond) f = conditionForce(e.cond, vel * g_cfg.ffbDamperScale); tg = g_cfg.gDamper; break;
+            case vj::ET_INRT:  if (e.hasCond) f = conditionForce(e.cond, acc * g_cfg.ffbInertiaScale); tg = g_cfg.gInertia; break;
             case vj::ET_FRCTN:
-                if (e.hasCond && std::fabs(vel) > 0.02) {
+                if (e.hasCond) {   // rampa morbida vicino a velocita' zero, niente scatti
                     double coeff = (vel > 0 ? e.cond.PosCoeff : e.cond.NegCoeff) / 10000.0;
-                    f = -sgn(vel) * coeff;
+                    f = -coeff * clampd(vel / 0.5, -1.0, 1.0);
                 }
+                tg = g_cfg.gFriction;
                 break;
             default: break;
             }
-            total += f * e.gain;
+            total += f * e.gain * tg;
         }
     }
+    g_activeMask = mask;
     double g = g_devGain;
     LeaveCriticalSection(&g_ffbLock);
     return clampd(total * g * g_cfg.ffbGain, -1.0, 1.0);
@@ -399,7 +420,9 @@ static double computeForce(double pos, double vel, double acc, DWORD now) {
 static void forceToMotors(double force, XVibration& v) {
     if (g_cfg.ffbInvert) force = -force;
     double mag = std::fabs(force);
-    if (mag < 0.005) { v.wLeftMotorSpeed = v.wRightMotorSpeed = 0; return; }
+    double dz = g_cfg.ffbDeadzone;
+    if (mag <= dz || mag < 0.005) { v.wLeftMotorSpeed = v.wRightMotorSpeed = 0; return; }
+    mag = (mag - dz) / (1.0 - dz);
     mag = g_cfg.ffbMinForce + (1.0 - g_cfg.ffbMinForce) * mag;
     WORD m = (WORD)(clampd(mag, 0.0, 1.0) * 65535.0);
     switch (g_cfg.ffbMode) {
@@ -530,6 +553,9 @@ static int runFfbTest() {
     if (slot < 0) { printf("Nessun controller trovato.\n"); return 1; }
     printf("\nTest motori sullo slot %d. Tieni il volante leggermente con le mani.\n\n", slot);
     const WORD half = 32768;
+    printf("0) Motori SPENTI per 4 s: gira il volante. Se e' gia' duro adesso, la rigidita' viene\n"
+           "   dalla molla di centraggio interna del volante, non da questo programma.\n");
+    vibrate(slot, 0, 0, 4000); Sleep(300);
     printf("1) Motore SINISTRO (left motor) al 50%% per 2 s ...\n");  vibrate(slot, half, 0, 2000); Sleep(800);
     printf("2) Motore DESTRO (right motor) al 50%% per 2 s ...\n");   vibrate(slot, 0, half, 2000); Sleep(800);
     printf("3) Entrambi al 50%% per 2 s ...\n");                     vibrate(slot, half, half, 2000); Sleep(800);
@@ -540,6 +566,7 @@ static int runFfbTest() {
            " - Se al passo 1 il volante tira a SINISTRA e al passo 2 a DESTRA: mode=directional, invert=0\n"
            " - Se al passo 1 tira a DESTRA e al passo 2 a SINISTRA:             mode=directional, invert=1\n"
            " - Se reagisce solo uno dei due passi o vibra soltanto:            mode=rumble (oppure left/right)\n"
+           " - Se al passo 0 era gia' duro: e' la molla interna del volante (vedi README).\n"
            " - Al passo 4 annota la %% a cui il motore inizia a muovere il volante: usala come min_force.\n");
     return 0;
 }
@@ -634,7 +661,7 @@ static int runBridge() {
     DWORD lastPacket = 0xFFFFFFFF, lastScan = 0, lastStatus = 0, lastFfb = 0;
     WORD prevButtons = 0;
     bool connected = false;
-    double prevPos = 0.0, prevVel = 0.0, curPos = 0.0, acc = 0, brk = 0, lastForce = 0;
+    double prevPos = 0.0, vel = 0.0, accel = 0.0, curPos = 0.0, acc = 0, brk = 0, lastForce = 0;
     LARGE_INTEGER freq, prevT; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&prevT);
     XVibration lastVib{ 0xFFFF, 0xFFFF };
 
@@ -663,16 +690,27 @@ static int runBridge() {
         }
         const XGamepad& gp = s.Gamepad;
 
-        // ---- posizione/velocita' per FFB (calcolate sempre) ----
-        LARGE_INTEGER t; QueryPerformanceCounter(&t);
-        double dt = (double)(t.QuadPart - prevT.QuadPart) / freq.QuadPart;
-        prevT = t;
+        // ---- posizione/velocita' per FFB ----
+        // La velocita' si calcola solo quando la posizione cambia davvero, usando il tempo
+        // trascorso dall'ultimo cambiamento: il volante wireless aggiorna la posizione molto
+        // meno spesso del ciclo di lettura, e calcolarla a ogni ciclo creava picchi enormi
+        // che rendevano damper/friction durissimi.
         double rawPos = clampd(gp.sThumbLX / 32767.0, -1.0, 1.0);
         if (g_cfg.steerInvert) rawPos = -rawPos;
-        double vel = dt > 0 ? (rawPos - prevPos) / dt : 0.0;
-        vel = prevVel * 0.8 + vel * 0.2;                  // filtro passa basso
-        double accel = dt > 0 ? (vel - prevVel) / dt : 0.0;
-        prevPos = rawPos; prevVel = vel;
+        {
+            LARGE_INTEGER t; QueryPerformanceCounter(&t);
+            double dt = (double)(t.QuadPart - prevT.QuadPart) / freq.QuadPart;
+            if (rawPos != prevPos && dt > 0.001) {
+                double inst = (rawPos - prevPos) / dt;
+                double nv = vel * 0.6 + inst * 0.4;
+                accel = accel * 0.6 + ((nv - vel) / dt) * 0.4;
+                vel = nv; prevPos = rawPos; prevT = t;
+            } else if (dt > 0.05) {                       // fermo da 50 ms: velocita' a zero
+                vel *= 0.5; accel = 0.0;
+                if (std::fabs(vel) < 0.01) vel = 0.0;
+                prevT = t;
+            }
+        }
 
         // ---- assi e pulsanti -> vJoy (solo se lo stato e' cambiato) ----
         if (s.dwPacketNumber != lastPacket) {
@@ -717,8 +755,21 @@ static int runBridge() {
 
         if (g_cfg.status && now - lastStatus >= 100) {
             lastStatus = now;
-            printf("\rSterzo %+5.0f%%  Gas %3.0f%%  Freno %3.0f%%  FFB %+4.0f%%  pkt %ld   ",
-                   curPos * 100, acc * 100, brk * 100, lastForce * 100, (long)g_ffbPackets);
+            char eff[16] = "";
+            if (g_cfg.ffbDebug) {
+                unsigned m = g_activeMask;
+                if (m & (1u << vj::ET_CONST)) strcat(eff, "C");
+                if (m & (1u << vj::ET_RAMP))  strcat(eff, "R");
+                if (m & ((1u << vj::ET_SQR) | (1u << vj::ET_SINE) | (1u << vj::ET_TRNGL) |
+                         (1u << vj::ET_STUP) | (1u << vj::ET_STDN))) strcat(eff, "P");
+                if (m & (1u << vj::ET_SPRNG)) strcat(eff, "S");
+                if (m & (1u << vj::ET_DMPR))  strcat(eff, "D");
+                if (m & (1u << vj::ET_FRCTN)) strcat(eff, "F");
+                if (m & (1u << vj::ET_INRT))  strcat(eff, "I");
+                if (!eff[0]) strcat(eff, "-");
+            }
+            printf("\rSterzo %+5.0f%%  Gas %3.0f%%  Freno %3.0f%%  FFB %+4.0f%%  Effetti %-7s pkt %ld   ",
+                   curPos * 100, acc * 100, brk * 100, lastForce * 100, eff, (long)g_ffbPackets);
             fflush(stdout);
         }
         Sleep(g_cfg.pollMs);
@@ -748,7 +799,7 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
 
-    printf("MadCatz Xbox 360 Wireless FF Racing Wheel -> vJoy  (v1.0)\n");
+    printf("MadCatz Xbox 360 Wireless FF Racing Wheel -> vJoy  (v1.1)\n");
     if (GetFileAttributesW(g_iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
         printf("(madcatz_wheel.ini non trovato: uso i valori predefiniti)\n");
     loadConfig();
