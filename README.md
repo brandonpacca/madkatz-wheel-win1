@@ -145,6 +145,7 @@ destro. Usa `--ffb-test` per verificare il comportamento del tuo volante e regol
 | `madcatz_wheel.exe --list`     | elenca i controller XInput e il loro tipo |
 | `madcatz_wheel.exe --monitor`  | valori grezzi di assi e pulsanti in tempo reale (non richiede vJoy) |
 | `madcatz_wheel.exe --ffb-test` | prova i motori per calibrare il force feedback |
+| `madcatz_wheel.exe --scan`     | cerca valori dei motori che riducono la molla di centraggio |
 
 ## Compilazione
 
@@ -173,9 +174,14 @@ programma o da `C:\Program Files\vJoy\x64\`.
 ### Sterzo sempre duro
 
 1. **Chiudi il programma e il gioco** e gira il volante (oppure guarda il passo 0 di `--ffb-test`).
-   Se è duro anche così, la rigidità viene dalla **molla di centraggio interna** del volante,
-   gestita dal suo firmware: nessun programma su PC può disattivarla, perché il driver
-   Microsoft non espone alcun comando per farlo.
+   Se è duro anche così, la rigidità viene dalla **molla di centraggio attiva** del volante,
+   gestita dal suo firmware quando è collegato l'alimentatore. In questo caso:
+   - avvia `madcatz_wheel.exe --scan`: invia ai motori varie combinazioni e ti chiede di
+     valutare la rigidità di ognuna. Se una combinazione la riduce, il programma ti dice
+     quali valori mettere in `idle_left` / `idle_right` nella sezione `[ffb]`;
+   - prova a **staccare l'alimentatore** e usare solo le batterie: la resistenza attiva e il
+     force feedback richiedono l'alimentatore, quindi a batterie lo sterzo dovrebbe girare
+     libero (ma senza force feedback).
 2. Se è morbido a programma chiuso ma duro in gioco, guarda la riga di stato mentre giri:
    - `FFB` vicino a 0% → la rigidità non arriva dal programma.
    - `Effetti` mostra cosa sta inviando il gioco: **S** = spring (molla), **D** = damper,

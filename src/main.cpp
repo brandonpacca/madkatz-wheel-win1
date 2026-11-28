@@ -17,12 +17,14 @@
 //       madcatz_wheel.exe --list     elenca i controller XInput collegati
 //       madcatz_wheel.exe --monitor  mostra i valori grezzi (per verificare la mappatura)
 //       madcatz_wheel.exe --ffb-test prova i motori (per calibrare la direzione del FFB)
+//       madcatz_wheel.exe --scan     cerca valori dei motori che riducono la molla di centraggio
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#include <conio.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -117,6 +119,7 @@ struct Config {
     double gConst = 1.0, gRamp = 1.0, gPeriodic = 1.0, gSpring = 1.0, gDamper = 0.0, gFriction = 0.0, gInertia = 0.0;
     bool   ffbDebug = false;
     int    ffbRateMs = 8;
+    WORD   idleLeft = 0, idleRight = 0;   // valori motori inviati a riposo (vedi --scan)
 } g_cfg;
 
 static std::wstring g_iniPath, g_exeDir;
@@ -212,6 +215,8 @@ static void loadConfig() {
     c.gInertia  = clampd(iniDbl(L"ffb", L"inertia_gain", 0.0) / 100.0, 0.0, 3.0);
     c.ffbDebug  = iniBool(L"ffb", L"show_effects", true);
     c.ffbRateMs       = (int)clampd(iniInt(L"ffb", L"update_ms", 8), 2, 100);
+    c.idleLeft  = (WORD)(clampd(iniDbl(L"ffb", L"idle_left", 0.0), 0.0, 100.0) / 100.0 * 65535.0 + 0.5);
+    c.idleRight = (WORD)(clampd(iniDbl(L"ffb", L"idle_right", 0.0), 0.0, 100.0) / 100.0 * 65535.0 + 0.5);
 }
 
 // =====================================================================================
@@ -417,7 +422,7 @@ static double computeForce(double pos, double vel, double acc, DWORD now) {
     return clampd(total * g * g_cfg.ffbGain, -1.0, 1.0);
 }
 
-static void forceToMotors(double force, XVibration& v) {
+static void forceToMotorsRaw(double force, XVibration& v) {
     if (g_cfg.ffbInvert) force = -force;
     double mag = std::fabs(force);
     double dz = g_cfg.ffbDeadzone;
@@ -434,6 +439,12 @@ static void forceToMotors(double force, XVibration& v) {
         v.wRightMotorSpeed = force > 0 ? m : 0;
         break;
     }
+}
+
+static void forceToMotors(double force, XVibration& v) {
+    forceToMotorsRaw(force, v);
+    if (v.wLeftMotorSpeed  < g_cfg.idleLeft)  v.wLeftMotorSpeed  = g_cfg.idleLeft;
+    if (v.wRightMotorSpeed < g_cfg.idleRight) v.wRightMotorSpeed = g_cfg.idleRight;
 }
 
 // =====================================================================================
@@ -546,6 +557,61 @@ static void vibrate(int slot, WORD l, WORD r, DWORD ms) {
     while (g_running && GetTickCount() < end) { g_xi.SetState(slot, &v); Sleep(50); }
     XVibration z{ 0, 0 };
     g_xi.SetState(slot, &z);
+}
+
+// Prova interattiva: invia varie combinazioni ai motori e chiede di valutare la rigidita'.
+// Serve a capire se il firmware del volante riduce la molla di centraggio con qualche valore.
+static int runScan() {
+    int slot = findWheelSlot(true);
+    if (slot < 0) { printf("Nessun controller trovato.\n"); return 1; }
+    struct Step { const char* name; int l, r; } steps[] = {
+        { "motori spenti",          0,   0 },
+        { "sinistro 10%",          10,   0 }, { "sinistro 25%", 25, 0 }, { "sinistro 50%", 50, 0 }, { "sinistro 100%", 100, 0 },
+        { "destro 10%",             0,  10 }, { "destro 25%",   0, 25 }, { "destro 50%",   0, 50 }, { "destro 100%",   0, 100 },
+        { "entrambi 10%",          10,  10 }, { "entrambi 25%", 25, 25 }, { "entrambi 50%", 50, 50 }, { "entrambi 100%", 100, 100 },
+        { "motori spenti (di nuovo)", 0, 0 },
+    };
+    const int n = sizeof(steps) / sizeof(steps[0]);
+    int rating[sizeof(steps) / sizeof(steps[0])] = {};
+    printf("\nScansione rigidita' sullo slot %d.\n"
+           "Per ogni passo gira lo sterzo a destra e sinistra e scrivi quanto e' duro:\n"
+           "  1 = morbido/libero   3 = normale   5 = durissimo   (0 = tira da solo da un lato)\n"
+           "poi premi Invio. Ctrl+C per interrompere.\n\n", slot);
+    for (int i = 0; i < n && g_running; ++i) {
+        XVibration v{ (WORD)(steps[i].l * 655.35), (WORD)(steps[i].r * 655.35) };
+        g_xi.SetState(slot, &v);
+        printf("Passo %2d  [%-24s]  rigidita' (0-5): ", i + 1, steps[i].name);
+        fflush(stdout);
+        char line[32] = {}; int len = 0;
+        DWORD lastSend = GetTickCount();
+        while (g_running) {
+            if (_kbhit()) {
+                int ch = _getch();
+                if (ch == '\r' || ch == '\n') { printf("\n"); break; }
+                if (ch == 8 && len > 0) { --len; line[len] = 0; printf("\b \b"); }
+                else if (ch >= '0' && ch <= '9' && len < 2) { line[len++] = (char)ch; printf("%c", ch); }
+                fflush(stdout);
+            } else {
+                Sleep(20);
+                // riscrive lo stato dei motori mentre aspetta (alcuni volanti lo azzerano)
+                if (GetTickCount() - lastSend >= 200) { g_xi.SetState(slot, &v); lastSend = GetTickCount(); }
+            }
+        }
+        rating[i] = atoi(line);
+    }
+    XVibration z{ 0, 0 }; g_xi.SetState(slot, &z);
+    printf("\n===== Risultati (copia e incolla questa tabella) =====\n");
+    for (int i = 0; i < n; ++i)
+        printf("%2d  %-24s  sx=%3d%%  dx=%3d%%  rigidita'=%d\n", i + 1, steps[i].name, steps[i].l, steps[i].r, rating[i]);
+    int best = 0;
+    for (int i = 1; i < n; ++i) if (rating[i] > 0 && (rating[best] == 0 || rating[i] < rating[best])) best = i;
+    if (rating[best] > 0 && rating[best] < rating[0])
+        printf("\nIl passo piu' morbido e' il %d: prova in madcatz_wheel.ini, sezione [ffb]:\n"
+               "  idle_left  = %d\n  idle_right = %d\n", best + 1, steps[best].l, steps[best].r);
+    else
+        printf("\nNessun valore dei motori riduce la rigidita': la molla di centraggio e' gestita\n"
+               "dal firmware del volante e non e' controllabile via XInput.\n");
+    return 0;
 }
 
 static int runFfbTest() {
@@ -752,6 +818,11 @@ static int runBridge() {
                 if (g_xi.SetState(g_activeSlot, &v) == ERROR_SUCCESS) lastVib = v;
             }
         }
+        else if (!ffbOn && (g_cfg.idleLeft || g_cfg.idleRight) &&
+                 (lastVib.wLeftMotorSpeed != g_cfg.idleLeft || lastVib.wRightMotorSpeed != g_cfg.idleRight)) {
+            XVibration v{ g_cfg.idleLeft, g_cfg.idleRight };   // FFB spento: invia solo i valori di riposo
+            if (g_xi.SetState(g_activeSlot, &v) == ERROR_SUCCESS) lastVib = v;
+        }
 
         if (g_cfg.status && now - lastStatus >= 100) {
             lastStatus = now;
@@ -795,11 +866,11 @@ int wmain(int argc, wchar_t** argv) {
 
     std::wstring mode = argc > 1 ? argv[1] : L"";
     if (mode == L"--help" || mode == L"-h" || mode == L"/?") {
-        printf("madcatz_wheel.exe [--list | --monitor | --ffb-test]\n");
+        printf("madcatz_wheel.exe [--list | --monitor | --ffb-test | --scan]\n");
         return 0;
     }
 
-    printf("MadCatz Xbox 360 Wireless FF Racing Wheel -> vJoy  (v1.1)\n");
+    printf("MadCatz Xbox 360 Wireless FF Racing Wheel -> vJoy  (v1.2)\n");
     if (GetFileAttributesW(g_iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
         printf("(madcatz_wheel.ini non trovato: uso i valori predefiniti)\n");
     loadConfig();
@@ -809,6 +880,7 @@ int wmain(int argc, wchar_t** argv) {
     if (mode == L"--list")     return runList();
     if (mode == L"--monitor")  return runMonitor();
     if (mode == L"--ffb-test") return runFfbTest();
+    if (mode == L"--scan")     return runScan();
 
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\MadCatzWheelBridge");
     if (GetLastError() == ERROR_ALREADY_EXISTS) { printf("Il programma e' gia' in esecuzione.\n"); return 1; }
