@@ -179,9 +179,10 @@ programma o da `C:\Program Files\vJoy\x64\`.
    - avvia `madcatz_wheel.exe --scan`: invia ai motori varie combinazioni e ti chiede di
      valutare la rigidità di ognuna. Se una combinazione la riduce, il programma ti dice
      quali valori mettere in `idle_left` / `idle_right` nella sezione `[ffb]`;
-   - prova a **staccare l'alimentatore** e usare solo le batterie: la resistenza attiva e il
-     force feedback richiedono l'alimentatore, quindi a batterie lo sterzo dovrebbe girare
-     libero (ma senza force feedback).
+   - solo se il tuo esemplare ha anche il vano batterie: prova a **staccare l'alimentatore** e
+     usare le batterie. La resistenza attiva e il force feedback richiedono l'alimentatore,
+     quindi a batterie lo sterzo dovrebbe girare libero (ma senza force feedback). Se il
+     volante si alimenta solo dalla rete, questa prova non è possibile: usa `--scan`.
 2. Se è morbido a programma chiuso ma duro in gioco, guarda la riga di stato mentre giri:
    - `FFB` vicino a 0% → la rigidità non arriva dal programma.
    - `Effetti` mostra cosa sta inviando il gioco: **S** = spring (molla), **D** = damper,
